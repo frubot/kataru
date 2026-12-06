@@ -80,6 +80,21 @@ fn json_schema(response_format: &Value) -> Option<Value> {
         .cloned()
 }
 
+/// Reads the Kataru/OpenAI-style reasoning effort. Only the four values Kataru
+/// exposes are accepted so that an unknown field never breaks the conversion.
+fn requested_reasoning_effort(source: &Map<String, Value>) -> Option<&str> {
+    let effort = source
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            source
+                .get("reasoning")
+                .and_then(|reasoning| reasoning.get("effort"))
+                .and_then(Value::as_str)
+        })?;
+    matches!(effort, "none" | "low" | "medium" | "high").then_some(effort)
+}
+
 pub fn request_from_openai(input: &Value) -> AppResult<Value> {
     let source = input.as_object().ok_or_else(|| {
         AppError::BadRequest(
@@ -149,12 +164,26 @@ pub fn request_from_openai(input: &Value) -> AppResult<Value> {
             Value::String(system_parts.join("\n\n")),
         );
     }
+    // Adaptive thinking cannot be combined with sampling parameters
+    // (`temperature` / `top_p` / `top_k`) on the Anthropic Messages API.
+    let effort = requested_reasoning_effort(source);
+    let thinking_enabled = matches!(effort, Some("low" | "medium" | "high"));
+    if thinking_enabled {
+        body.insert("thinking".to_owned(), json!({ "type": "adaptive" }));
+    } else if effort == Some("none") {
+        body.insert("thinking".to_owned(), json!({ "type": "disabled" }));
+    }
     for key in ["stream", "top_p", "top_k"] {
+        if thinking_enabled && matches!(key, "top_p" | "top_k") {
+            continue;
+        }
         if let Some(value) = source.get(key).filter(|value| !value.is_null()) {
             body.insert(key.to_owned(), value.clone());
         }
     }
-    if let Some(temperature) = source.get("temperature").and_then(Value::as_f64) {
+    if !thinking_enabled
+        && let Some(temperature) = source.get("temperature").and_then(Value::as_f64)
+    {
         body.insert("temperature".to_owned(), json!(temperature.clamp(0.0, 1.0)));
     }
     if let Some(stop) = source.get("stop").filter(|value| !value.is_null()) {
@@ -165,11 +194,18 @@ pub fn request_from_openai(input: &Value) -> AppResult<Value> {
         };
         body.insert("stop_sequences".to_owned(), stop_sequences);
     }
+    let mut output_config = Map::new();
     if let Some(schema) = source.get("response_format").and_then(json_schema) {
-        body.insert(
-            "output_config".to_owned(),
-            json!({ "format": { "type": "json_schema", "schema": schema } }),
+        output_config.insert(
+            "format".to_owned(),
+            json!({ "type": "json_schema", "schema": schema }),
         );
+    }
+    if thinking_enabled && let Some(effort) = effort {
+        output_config.insert("effort".to_owned(), json!(effort));
+    }
+    if !output_config.is_empty() {
+        body.insert("output_config".to_owned(), Value::Object(output_config));
     }
     Ok(Value::Object(body))
 }
@@ -464,6 +500,87 @@ mod tests {
             Some(&json!("object"))
         );
         assert_eq!(converted["max_tokens"], DEFAULT_MAX_TOKENS);
+    }
+
+    #[test]
+    fn converts_reasoning_effort_into_adaptive_thinking() {
+        let converted = request_from_openai(&json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{"role": "user", "content": "Return JSON"}],
+            "temperature": 0.7,
+            "top_p": 0.9,
+            "top_k": 40,
+            "reasoning_effort": "high",
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "answer",
+                    "schema": {"type": "object", "properties": {"answer": {"type": "string"}}}
+                }
+            }
+        }))
+        .unwrap();
+
+        assert_eq!(converted["thinking"], json!({"type": "adaptive"}));
+        assert_eq!(
+            converted.pointer("/output_config/effort"),
+            Some(&json!("high"))
+        );
+        // response_format の schema と effort が同じ output_config に共存する。
+        assert_eq!(
+            converted.pointer("/output_config/format/schema/type"),
+            Some(&json!("object"))
+        );
+        // thinking 有効時のサンプリングパラメータは送らない。
+        assert!(converted.get("temperature").is_none());
+        assert!(converted.get("top_p").is_none());
+        assert!(converted.get("top_k").is_none());
+    }
+
+    #[test]
+    fn accepts_openrouter_style_reasoning_effort() {
+        let converted = request_from_openai(&json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{"role": "user", "content": "hello"}],
+            "reasoning": {"effort": "medium"}
+        }))
+        .unwrap();
+
+        assert_eq!(converted["thinking"], json!({"type": "adaptive"}));
+        assert_eq!(
+            converted.pointer("/output_config/effort"),
+            Some(&json!("medium"))
+        );
+    }
+
+    #[test]
+    fn disables_thinking_for_none_effort_and_keeps_sampling() {
+        let converted = request_from_openai(&json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{"role": "user", "content": "hello"}],
+            "temperature": 1.05,
+            "reasoning_effort": "none"
+        }))
+        .unwrap();
+
+        assert_eq!(converted["thinking"], json!({"type": "disabled"}));
+        assert_eq!(converted["temperature"], 1.0);
+        assert!(converted.get("output_config").is_none());
+    }
+
+    #[test]
+    fn ignores_unknown_reasoning_effort_values() {
+        let converted = request_from_openai(&json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{"role": "user", "content": "hello"}],
+            "temperature": 0.5,
+            "reasoning_effort": "extreme"
+        }))
+        .unwrap();
+
+        assert!(converted.get("thinking").is_none());
+        assert!(converted.get("output_config").is_none());
+        assert_eq!(converted["temperature"], 0.5);
     }
 
     #[test]

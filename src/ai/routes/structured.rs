@@ -8,7 +8,10 @@ use crate::error::{AppError, AppResult};
 
 use super::{
     super::api_client::{AiApiClient, map_request_error},
-    common::{read_upstream_json, upstream_error},
+    common::{
+        is_reasoning_rejection, read_upstream_json, reasoning_effort, take_reasoning_effort,
+        upstream_error,
+    },
 };
 
 fn response_format_for_schema(schema: Value) -> Value {
@@ -22,22 +25,28 @@ fn response_format_for_schema(schema: Value) -> Value {
     }
 }
 
-/// Shared completion sender: normalizes a Kataru request body for the upstream API and
-/// optionally attaches a structured-output `response_format`.
-async fn completion_attempt(
+/// Builds the upstream completion body. Request-only camelCase fields are
+/// normalized, and the reasoning effort is written in the shape the selected
+/// connection understands.
+#[allow(clippy::too_many_arguments)]
+fn build_completion_body(
     api_client: &AiApiClient,
     request: &Value,
     response_format: Option<&Value>,
     use_response_format: bool,
     require_parameters: bool,
     should_stream: bool,
-    timeout_secs: u64,
-) -> AppResult<reqwest::Response> {
+    include_reasoning_effort: bool,
+) -> AppResult<Value> {
     let mut body = request.as_object().cloned().ok_or_else(|| {
         AppError::BadRequest(
             "completion request はJSONオブジェクトである必要があります。".to_owned(),
         )
     })?;
+    let mut requested_effort = take_reasoning_effort(&mut body);
+    if !include_reasoning_effort {
+        requested_effort = None;
+    }
     if let Some(system_prompt) = body
         .remove("systemPrompt")
         .and_then(|value| value.as_str().map(ToOwned::to_owned))
@@ -81,22 +90,8 @@ async fn completion_attempt(
         body.remove("response_format");
     }
     if api_client.is_openrouter() {
-        let requested_effort = body
-            .remove("reasoningEffort")
-            .and_then(|value| value.as_str().map(ToOwned::to_owned));
-        if !body.contains_key("reasoning") {
-            let is_memory_extraction = response_format
-                .and_then(|response_format| response_format.pointer("/json_schema/name"))
-                .and_then(Value::as_str)
-                == Some("memory_save_updates");
-            let effort = match requested_effort.as_deref() {
-                Some("none") => "none",
-                Some("low") => "low",
-                Some("medium") => "medium",
-                Some("high") => "high",
-                _ if is_memory_extraction => "low",
-                _ => "none",
-            };
+        if include_reasoning_effort && !body.contains_key("reasoning") {
+            let effort = requested_effort.unwrap_or("none");
             body.insert("reasoning".to_owned(), json!({ "effort": effort }));
         }
         let mut provider_options = body
@@ -115,14 +110,24 @@ async fn completion_attempt(
             body.insert("provider".to_owned(), Value::Object(provider_options));
         }
     } else if api_client.is_openai_compatible() {
-        body.remove("reasoningEffort");
+        body.remove("reasoning");
+        if let Some(effort) = requested_effort {
+            body.insert("reasoning_effort".to_owned(), json!(effort));
+        }
         if !api_client.supports_extended_sampling() {
             body.remove("top_k");
             body.remove("min_p");
             body.remove("repetition_penalty");
         }
     } else {
-        body.remove("reasoningEffort");
+        // Anthropic は `request_from_openai` が `reasoning_effort` を
+        // thinking / output_config に変換する。
+        body.remove("reasoning");
+        if api_client.is_anthropic()
+            && let Some(effort) = requested_effort
+        {
+            body.insert("reasoning_effort".to_owned(), json!(effort));
+        }
     }
     // 使用量はストリーミングの終端チャンクでしか返さないサーバーが多い。
     // OpenRouter に限らず OpenAI 互換のローカルサーバーにも要求する。応答に
@@ -135,9 +140,156 @@ async fn completion_attempt(
     } else {
         body.remove("stream_options");
     }
+    Ok(Value::Object(body))
+}
+
+/// Shared completion sender: normalizes a Kataru request body for the upstream API and
+/// optionally attaches a structured-output `response_format`.
+#[allow(clippy::too_many_arguments)]
+async fn completion_attempt(
+    api_client: &AiApiClient,
+    request: &Value,
+    response_format: Option<&Value>,
+    use_response_format: bool,
+    require_parameters: bool,
+    should_stream: bool,
+    include_reasoning_effort: bool,
+    timeout_secs: u64,
+) -> AppResult<reqwest::Response> {
+    let body = build_completion_body(
+        api_client,
+        request,
+        response_format,
+        use_response_format,
+        require_parameters,
+        should_stream,
+        include_reasoning_effort,
+    )?;
     api_client
-        .send_json("chat/completions", &Value::Object(body), timeout_secs)
+        .send_json("chat/completions", &body, timeout_secs)
         .await
+}
+
+/// Sends a completion and retries when the upstream rejects an optional
+/// feature: OpenRouter `require_parameters`, `response_format`, or the
+/// reasoning/thinking parameters of OpenAI-compatible and Anthropic servers.
+/// Returns the last response (success or error) for the caller to report.
+#[allow(clippy::too_many_arguments)]
+async fn completion_with_fallbacks(
+    api_client: &AiApiClient,
+    request: &Value,
+    response_format: Option<&Value>,
+    use_response_format: bool,
+    require_parameters: bool,
+    should_stream: bool,
+    timeout_secs: u64,
+) -> AppResult<reqwest::Response> {
+    let effort_requested = reasoning_effort(request).is_some();
+    let mut response = completion_attempt(
+        api_client,
+        request,
+        response_format,
+        use_response_format,
+        require_parameters,
+        should_stream,
+        true,
+        timeout_secs,
+    )
+    .await?;
+
+    if response.status().is_success() {
+        return Ok(response);
+    }
+
+    if api_client.is_openrouter() {
+        if use_response_format && require_parameters {
+            drop(response);
+            response = completion_attempt(
+                api_client,
+                request,
+                response_format,
+                true,
+                false,
+                should_stream,
+                true,
+                timeout_secs,
+            )
+            .await?;
+            if response.status().is_success() {
+                return Ok(response);
+            }
+        }
+        if use_response_format {
+            drop(response);
+            response = completion_attempt(
+                api_client,
+                request,
+                response_format,
+                false,
+                false,
+                should_stream,
+                true,
+                timeout_secs,
+            )
+            .await?;
+        }
+        return Ok(response);
+    }
+
+    // 構造化出力をなるべく維持するため、400/422 時はまず推論パラメータだけ外して
+    // 再試行する。それでも失敗すれば response_format を外し、最後に両方外す。
+    if effort_requested && is_reasoning_rejection(response.status()) {
+        drop(response);
+        response = completion_attempt(
+            api_client,
+            request,
+            response_format,
+            use_response_format,
+            false,
+            should_stream,
+            false,
+            timeout_secs,
+        )
+        .await?;
+        if response.status().is_success() {
+            return Ok(response);
+        }
+    }
+
+    let retry_without_format = use_response_format
+        && (!api_client.is_anthropic() || response.status() == StatusCode::BAD_REQUEST);
+    if retry_without_format {
+        drop(response);
+        response = completion_attempt(
+            api_client,
+            request,
+            response_format,
+            false,
+            false,
+            should_stream,
+            effort_requested,
+            timeout_secs,
+        )
+        .await?;
+        if response.status().is_success() {
+            return Ok(response);
+        }
+        if effort_requested && is_reasoning_rejection(response.status()) {
+            drop(response);
+            response = completion_attempt(
+                api_client,
+                request,
+                response_format,
+                false,
+                false,
+                should_stream,
+                false,
+                timeout_secs,
+            )
+            .await?;
+        }
+    }
+    Ok(response)
 }
 
 pub(crate) async fn structured_completion(
@@ -147,7 +299,7 @@ pub(crate) async fn structured_completion(
     timeout_secs: u64,
 ) -> AppResult<Value> {
     let response_format = response_format_for_schema(schema);
-    let first = completion_attempt(
+    let response = completion_with_fallbacks(
         api_client,
         &request,
         Some(&response_format),
@@ -157,44 +309,7 @@ pub(crate) async fn structured_completion(
         timeout_secs,
     )
     .await?;
-    if first.status().is_success() {
-        return read_upstream_json(api_client, first).await;
-    }
-    if api_client.is_anthropic() && first.status() == StatusCode::BAD_REQUEST {
-        drop(first);
-        let fallback = completion_attempt(
-            api_client,
-            &request,
-            Some(&response_format),
-            false,
-            false,
-            false,
-            timeout_secs,
-        )
-        .await?;
-        if fallback.status().is_success() {
-            return read_upstream_json(api_client, fallback).await;
-        }
-        return Err(upstream_error(fallback).await);
-    }
-    if !api_client.is_openrouter() {
-        return Err(upstream_error(first).await);
-    }
-
-    let second = completion_attempt(
-        api_client,
-        &request,
-        Some(&response_format),
-        true,
-        false,
-        false,
-        timeout_secs,
-    )
-    .await?;
-    if second.status().is_success() {
-        return read_upstream_json(api_client, second).await;
-    }
-    Err(upstream_error(second).await)
+    read_upstream_json(api_client, response).await
 }
 
 fn stream_event_end(buffer: &[u8]) -> Option<(usize, usize)> {
@@ -502,7 +617,7 @@ where
 {
     let started_at = Instant::now();
     let response_format = response_format_for_schema(schema);
-    let first = completion_attempt(
+    let response = completion_with_fallbacks(
         api_client,
         &request,
         Some(&response_format),
@@ -512,44 +627,7 @@ where
         timeout_secs,
     )
     .await?;
-    if first.status().is_success() {
-        return read_structured_stream(api_client, first, &mut on_content, started_at).await;
-    }
-    if api_client.is_anthropic() && first.status() == StatusCode::BAD_REQUEST {
-        drop(first);
-        let fallback = completion_attempt(
-            api_client,
-            &request,
-            Some(&response_format),
-            false,
-            false,
-            true,
-            timeout_secs,
-        )
-        .await?;
-        if fallback.status().is_success() {
-            return read_structured_stream(api_client, fallback, &mut on_content, started_at).await;
-        }
-        return Err(upstream_error(fallback).await);
-    }
-    if !api_client.is_openrouter() {
-        return Err(upstream_error(first).await);
-    }
-
-    let second = completion_attempt(
-        api_client,
-        &request,
-        Some(&response_format),
-        true,
-        false,
-        true,
-        timeout_secs,
-    )
-    .await?;
-    if second.status().is_success() {
-        return read_structured_stream(api_client, second, &mut on_content, started_at).await;
-    }
-    Err(upstream_error(second).await)
+    read_structured_stream(api_client, response, &mut on_content, started_at).await
 }
 
 /// 構造化出力を使わない完了。`response_format` を送らないため、OpenRouter の
@@ -559,7 +637,7 @@ pub(crate) async fn plain_text_completion(
     request: Value,
     timeout_secs: u64,
 ) -> AppResult<Value> {
-    let response = completion_attempt(
+    let response = completion_with_fallbacks(
         api_client,
         &request,
         None,
@@ -569,9 +647,6 @@ pub(crate) async fn plain_text_completion(
         timeout_secs,
     )
     .await?;
-    if !response.status().is_success() {
-        return Err(upstream_error(response).await);
-    }
     read_upstream_json(api_client, response).await
 }
 
@@ -587,7 +662,8 @@ where
 {
     let started_at = Instant::now();
     let response =
-        completion_attempt(api_client, &request, None, false, false, true, timeout_secs).await?;
+        completion_with_fallbacks(api_client, &request, None, false, false, true, timeout_secs)
+            .await?;
     read_structured_stream(api_client, response, &mut on_content, started_at).await
 }
 
@@ -654,15 +730,221 @@ pub(super) async fn plain_completion(
     body: Value,
     timeout_secs: u64,
 ) -> AppResult<Value> {
-    let response = api_client
-        .send_json("chat/completions", &body, timeout_secs)
-        .await?;
+    let response =
+        completion_with_fallbacks(api_client, &body, None, false, false, false, timeout_secs)
+            .await?;
     read_upstream_json(api_client, response).await
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use crate::ai_config::{
+        ConnectionKind, DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_OPENAI_BASE_URL, EffectiveAiConfig,
+        EffectiveConnection,
+    };
+
     use super::*;
+
+    fn test_client(kind: ConnectionKind, base_url: &str) -> AiApiClient {
+        let id = kind.builtin_id();
+        let connection = EffectiveConnection {
+            id: id.to_owned(),
+            name: kind.label().to_owned(),
+            kind,
+            base_url: base_url.to_owned(),
+            api_key: Some("test-secret".to_owned()),
+            source: Some(crate::ai_config::ConfigSource::Stored),
+            builtin: true,
+            editable: true,
+            deletable: false,
+            base_url_editable: true,
+            listed: true,
+            embeddings_enabled: false,
+            image_generation_enabled: false,
+            tts_enabled: false,
+            ignored_providers: Vec::new(),
+        };
+        AiApiClient::resolve_for(
+            reqwest::Client::new(),
+            "http://127.0.0.1:37371",
+            &EffectiveAiConfig {
+                connections: vec![connection],
+            },
+            None,
+            Some(id),
+        )
+        .unwrap()
+    }
+
+    fn body_for(client: &AiApiClient, effort: &str) -> Value {
+        build_completion_body(
+            client,
+            &json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoningEffort": effort,
+            }),
+            None,
+            false,
+            false,
+            false,
+            true,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn openrouter_sends_effort_in_the_reasoning_object() {
+        let client = test_client(ConnectionKind::OpenRouter, "https://openrouter.ai/api/v1");
+        for effort in ["none", "low", "medium", "high"] {
+            let body = body_for(&client, effort);
+            assert_eq!(body["reasoning"]["effort"], effort);
+            assert!(body.get("reasoningEffort").is_none());
+            assert!(body.get("reasoning_effort").is_none());
+        }
+    }
+
+    #[test]
+    fn openrouter_default_effort_is_none() {
+        let client = test_client(ConnectionKind::OpenRouter, "https://openrouter.ai/api/v1");
+        let body = build_completion_body(
+            &client,
+            &json!({"model": "m", "messages": []}),
+            None,
+            false,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(body["reasoning"]["effort"], "none");
+    }
+
+    #[test]
+    fn openai_compatible_sends_the_standard_reasoning_effort_field() {
+        let client = test_client(ConnectionKind::OpenAiCompatible, DEFAULT_OPENAI_BASE_URL);
+        for effort in ["none", "low", "medium", "high"] {
+            let body = body_for(&client, effort);
+            assert_eq!(body["reasoning_effort"], effort);
+            assert!(body.get("reasoning").is_none());
+            assert!(body.get("reasoningEffort").is_none());
+        }
+    }
+
+    #[test]
+    fn anthropic_receives_reasoning_effort_for_conversion() {
+        let client = test_client(ConnectionKind::Anthropic, DEFAULT_ANTHROPIC_BASE_URL);
+        for effort in ["none", "low", "medium", "high"] {
+            let body = body_for(&client, effort);
+            assert_eq!(body["reasoning_effort"], effort);
+            assert!(body.get("reasoning").is_none());
+            assert!(body.get("reasoningEffort").is_none());
+        }
+    }
+
+    #[test]
+    fn omitted_effort_is_not_sent_on_non_openrouter_connections() {
+        for (kind, base_url) in [
+            (ConnectionKind::OpenAiCompatible, DEFAULT_OPENAI_BASE_URL),
+            (ConnectionKind::Anthropic, DEFAULT_ANTHROPIC_BASE_URL),
+        ] {
+            let client = test_client(kind, base_url);
+            let body = build_completion_body(
+                &client,
+                &json!({"model": "m", "messages": [], "reasoningEffort": "high"}),
+                None,
+                false,
+                false,
+                false,
+                false,
+            )
+            .unwrap();
+            assert!(body.get("reasoning_effort").is_none());
+            assert!(body.get("reasoning").is_none());
+            assert!(body.get("reasoningEffort").is_none());
+        }
+    }
+
+    #[test]
+    fn openrouter_keeps_memory_extraction_explicit_low_effort() {
+        let client = test_client(ConnectionKind::OpenRouter, "https://openrouter.ai/api/v1");
+        let body = build_completion_body(
+            &client,
+            &json!({"model": "m", "messages": [], "reasoningEffort": "low"}),
+            Some(&json!({
+                "type": "json_schema",
+                "json_schema": {"name": "memory_save_updates", "schema": {"type": "object"}}
+            })),
+            true,
+            true,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(body["reasoning"]["effort"], "low");
+    }
+
+    #[tokio::test]
+    async fn openai_compatible_retries_without_effort_while_keeping_response_format() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let last_had_format = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let counter = attempts.clone();
+        let format_flag = last_had_format.clone();
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let counter = counter.clone();
+                let format_flag = format_flag.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    if body.get("reasoning_effort").is_some() {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            axum::Json(json!({"error": {"message": "unsupported parameter"}})),
+                        )
+                    } else {
+                        format_flag.store(body.get("response_format").is_some(), Ordering::SeqCst);
+                        (
+                            StatusCode::OK,
+                            axum::Json(json!({
+                                "choices": [{"message": {"role": "assistant", "content": "ok"}}]
+                            })),
+                        )
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = test_client(
+            ConnectionKind::OpenAiCompatible,
+            &format!("http://{addr}/v1"),
+        );
+        let data = structured_completion(
+            &client,
+            json!({
+                "model": "local-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoningEffort": "high",
+            }),
+            json!({"type": "object", "properties": {}}),
+            5,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(extract_message_text(&data), "ok");
+        // format + effort → format のみ（構造化出力を維持したまま2回目で成功）
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(last_had_format.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn accumulates_openai_structured_stream_content_and_usage() {

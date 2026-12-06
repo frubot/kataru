@@ -3,7 +3,7 @@
 // 開発用のデバッグビルドでは、ログを見られるようにコンソールを残す。
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use std::path::PathBuf;
 use std::{
     io::ErrorKind,
@@ -21,11 +21,11 @@ use tao::{
 use tokio::{runtime::Runtime, sync::oneshot};
 use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod downloads;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod keys;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod title_bar;
 
 /// 二重起動時に既存のウインドウを探すためのクラス名。
@@ -42,11 +42,11 @@ const BIND_RETRY_TIMEOUT: Duration = Duration::from_secs(6);
 enum UserEvent {
     ServerStopped(Result<(), String>),
     ForceExit,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     TitleBar(title_bar::Command),
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     AppView(title_bar::AppViewMessage),
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     DownloadFinished {
         path: Option<PathBuf>,
         success: bool,
@@ -100,8 +100,10 @@ fn run() -> Result<(), String> {
     }
 
     let window = build_window(&event_loop, config.development_origin.is_some())?;
+    #[cfg(target_os = "linux")]
+    connect_linux_window_signals(&window, proxy.clone());
     let mut web_context = WebContext::new(Some(config.data_dir.join("webview")));
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let mut title_bar = title_bar::TitleBar::build(&window, &mut web_context, proxy.clone())
         .map_err(webview_error)?;
     let mut webview = Some(build_webview(
@@ -112,7 +114,7 @@ fn run() -> Result<(), String> {
         proxy.clone(),
     )?);
     let mut shutdown_sender = Some(shutdown_sender);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let mut downloads = downloads::Downloads::default();
 
     event_loop.run(move |event, _, control_flow| {
@@ -124,7 +126,7 @@ fn run() -> Result<(), String> {
                 ..
             }
         );
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let close_requested = close_requested
             || matches!(
                 event,
@@ -153,26 +155,21 @@ fn run() -> Result<(), String> {
                 *control_flow = ControlFlow::Exit;
             }
             Event::UserEvent(UserEvent::ForceExit) => *control_flow = ControlFlow::Exit,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             Event::WindowEvent {
                 event: WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. },
                 ..
-            } => {
-                title_bar.layout(&window);
-                if let Some(view) = &webview {
-                    let _ = view.set_bounds(title_bar::app_bounds(&window));
-                }
-            }
-            #[cfg(windows)]
+            } => update_layout(&window, &title_bar, webview.as_ref()),
+            #[cfg(any(windows, target_os = "linux"))]
             Event::WindowEvent {
                 event: WindowEvent::Focused(_),
                 ..
             } => update_activation(&window, &title_bar, webview.as_ref()),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             Event::UserEvent(UserEvent::TitleBar(command)) => {
                 handle_title_bar_command(command, &window, &title_bar, webview.as_ref());
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             Event::UserEvent(UserEvent::AppView(message)) => {
                 handle_app_view_message(
                     message,
@@ -182,7 +179,7 @@ fn run() -> Result<(), String> {
                     webview.as_ref(),
                 );
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             Event::UserEvent(UserEvent::DownloadFinished { path, success }) => {
                 downloads.finished(webview.as_ref(), path, success);
             }
@@ -191,8 +188,38 @@ fn run() -> Result<(), String> {
     });
 }
 
+#[cfg(target_os = "linux")]
+fn connect_linux_window_signals(window: &Window, proxy: EventLoopProxy<UserEvent>) {
+    use gtk::prelude::*;
+    use tao::platform::unix::WindowExtUnix;
+
+    let gtk_window = window.gtk_window();
+    let state_proxy = proxy.clone();
+    gtk_window.connect_window_state_event(move |_, _| {
+        let _ = state_proxy.send_event(UserEvent::TitleBar(title_bar::Command::WindowStateChanged));
+        gtk::glib::Propagation::Proceed
+    });
+    gtk_window.connect_is_active_notify(move |_| {
+        let _ = proxy.send_event(UserEvent::TitleBar(title_bar::Command::ActivationChanged));
+    });
+}
+
+/// タイトルバーとアプリ画面の配置・最大化状態を同期する。
+#[cfg(any(windows, target_os = "linux"))]
+fn update_layout(window: &Window, title_bar: &title_bar::TitleBar, app_view: Option<&WebView>) {
+    title_bar.layout(window);
+    #[cfg(windows)]
+    if let Some(view) = app_view {
+        let _ = view.set_bounds(title_bar::app_bounds(window));
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(view) = app_view {
+        title_bar::sync_app_view_maximized(view, window.is_maximized());
+    }
+}
+
 /// アクティブ状態をタイトルバーに反映する。ほかのウインドウへ移ったら、開いているメニューも閉じる。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn update_activation(window: &Window, title_bar: &title_bar::TitleBar, app_view: Option<&WebView>) {
     if !title_bar.update_active(window)
         && let Some(view) = app_view
@@ -201,7 +228,7 @@ fn update_activation(window: &Window, title_bar: &title_bar::TitleBar, app_view:
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn handle_title_bar_command(
     command: title_bar::Command,
     window: &Window,
@@ -211,8 +238,16 @@ fn handle_title_bar_command(
     use title_bar::Command;
 
     match command {
-        Command::Ready => title_bar.sync(window),
+        Command::Ready => {
+            title_bar.sync(window);
+            #[cfg(target_os = "linux")]
+            if let Some(view) = app_view {
+                title_bar::sync_app_view_maximized(view, window.is_maximized());
+            }
+        }
         Command::ActivationChanged => update_activation(window, title_bar, app_view),
+        #[cfg(target_os = "linux")]
+        Command::WindowStateChanged => update_layout(window, title_bar, app_view),
         Command::Drag => {
             let _ = window.drag_window();
         }
@@ -241,7 +276,7 @@ fn handle_title_bar_command(
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn handle_app_view_message(
     message: title_bar::AppViewMessage,
     window: &Window,
@@ -252,7 +287,13 @@ fn handle_app_view_message(
     use title_bar::AppViewMessage;
 
     match message {
-        AppViewMessage::Theme(theme) => title_bar.set_theme(theme),
+        AppViewMessage::Theme(theme) => {
+            title_bar.set_theme(theme);
+            #[cfg(target_os = "linux")]
+            if let Some(view) = app_view {
+                title_bar::sync_app_view_maximized(view, window.is_maximized());
+            }
+        }
         AppViewMessage::ActivationChanged => update_activation(window, title_bar, app_view),
         AppViewMessage::MenuClosed => title_bar.clear_open_menu(),
         AppViewMessage::Shortcut(shortcut) => {
@@ -260,7 +301,10 @@ fn handle_app_view_message(
             if let Some(view) = app_view {
                 let _ = view.focus();
             }
-            shortcut.send();
+            shortcut.send(app_view);
+        }
+        AppViewMessage::Resize(direction) => {
+            let _ = window.drag_resize_window(direction);
         }
         AppViewMessage::RevealDownload => downloads.reveal_last(),
     }
@@ -310,6 +354,8 @@ fn build_window(event_loop: &EventLoop<UserEvent>, development: bool) -> Result<
             .with_decorations(false)
             .with_undecorated_shadow(true)
     };
+    #[cfg(target_os = "linux")]
+    let builder = builder.with_decorations(false);
     builder
         .build(event_loop)
         .map_err(|error| format!("ウインドウを作成できませんでした: {error}"))
@@ -320,7 +366,8 @@ fn build_webview(
     web_context: &mut WebContext,
     launch_url: &str,
     app_origins: Vec<String>,
-    #[cfg_attr(not(windows), allow(unused_variables))] proxy: EventLoopProxy<UserEvent>,
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
+    proxy: EventLoopProxy<UserEvent>,
 ) -> Result<WebView, String> {
     let builder = WebViewBuilder::new_with_web_context(web_context)
         .with_url(launch_url)
@@ -342,12 +389,18 @@ fn build_webview(
 
     #[cfg(target_os = "linux")]
     let result = {
+        use gtk::prelude::*;
         use tao::platform::unix::WindowExtUnix;
         use wry::WebViewBuilderExtUnix;
-        let container = window
+
+        let vbox = window
             .default_vbox()
             .ok_or_else(|| "ウインドウを作成できませんでした。".to_owned())?;
-        builder.build_gtk(container)
+        let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        vbox.pack_start(&container, true, true, 0);
+        let view = title_bar::configure_app_view(builder, window, proxy).build_gtk(&container);
+        container.show_all();
+        view
     };
     #[cfg(windows)]
     let result = title_bar::configure_app_view(builder, window, proxy).build_as_child(window);

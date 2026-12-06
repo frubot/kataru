@@ -15,8 +15,8 @@ use crate::{
 use super::{
     super::{anthropic, api_client::AiApiClient},
     common::{
-        ai_api_client_for_selection, copy_if_present, resolve_role_selection,
-        successful_json_response, upstream_error,
+        ai_api_client_for_selection, copy_if_present, is_reasoning_rejection, reasoning_effort,
+        resolve_role_selection, successful_json_response, upstream_error,
     },
 };
 
@@ -27,6 +27,7 @@ fn build_chat_body(
     use_required_parameters: bool,
     use_response_format: bool,
     should_stream: bool,
+    include_reasoning_effort: bool,
 ) -> AppResult<Value> {
     let input_messages = input
         .get("messages")
@@ -61,15 +62,16 @@ fn build_chat_body(
         copy_if_present(&mut body, input, "repetitionPenalty", "repetition_penalty");
     }
 
+    let requested_effort = include_reasoning_effort
+        .then(|| reasoning_effort(input))
+        .flatten();
     if api_client.is_openrouter() {
-        let effort = match input.get("reasoningEffort").and_then(Value::as_str) {
-            Some("none") => "none",
-            Some("low") => "low",
-            Some("medium") => "medium",
-            Some("high") => "high",
-            _ => "none",
-        };
-        body.insert("reasoning".to_owned(), json!({ "effort": effort }));
+        if include_reasoning_effort {
+            body.insert(
+                "reasoning".to_owned(),
+                json!({ "effort": requested_effort.unwrap_or("none") }),
+            );
+        }
         if should_stream {
             body.insert(
                 "stream_options".to_owned(),
@@ -79,6 +81,10 @@ fn build_chat_body(
         if use_response_format && requested_response_format.is_some() && use_required_parameters {
             body.insert("provider".to_owned(), json!({ "require_parameters": true }));
         }
+    } else if (api_client.is_openai_compatible() || api_client.is_anthropic())
+        && let Some(effort) = requested_effort
+    {
+        body.insert("reasoning_effort".to_owned(), json!(effort));
     }
     if api_client.is_anthropic() {
         copy_if_present(&mut body, input, "topK", "top_k");
@@ -93,6 +99,7 @@ async fn send_chat_attempt(
     use_required_parameters: bool,
     use_response_format: bool,
     should_stream: bool,
+    include_reasoning_effort: bool,
 ) -> AppResult<reqwest::Response> {
     let body = build_chat_body(
         input,
@@ -101,6 +108,7 @@ async fn send_chat_attempt(
         use_required_parameters,
         use_response_format,
         should_stream,
+        include_reasoning_effort,
     )?;
     api_client.send_json("chat/completions", &body, 120).await
 }
@@ -116,6 +124,7 @@ pub async fn chat(State(state): State<AppState>, Json(input): Json<Value>) -> Ap
     let require_parameters = has_response_format
         && input.get("requireParameters").and_then(Value::as_bool) == Some(true);
 
+    let effort_requested = reasoning_effort(&input).is_some();
     let mut upstream = send_chat_attempt(
         &api_client,
         &input,
@@ -123,34 +132,80 @@ pub async fn chat(State(state): State<AppState>, Json(input): Json<Value>) -> Ap
         require_parameters,
         has_response_format,
         should_stream,
+        true,
     )
     .await?;
 
     if !upstream.status().is_success() {
-        let retry_without_required =
-            api_client.is_openrouter() && has_response_format && require_parameters;
-        let retry_without_format = !api_client.is_openrouter() && has_response_format;
-        if retry_without_required || retry_without_format {
-            upstream = send_chat_attempt(
-                &api_client,
-                &input,
-                &selection.model,
-                false,
-                !retry_without_format,
-                should_stream,
-            )
-            .await?;
-        }
-        if api_client.is_openrouter() && has_response_format && !upstream.status().is_success() {
-            upstream = send_chat_attempt(
-                &api_client,
-                &input,
-                &selection.model,
-                false,
-                false,
-                should_stream,
-            )
-            .await?;
+        if api_client.is_openrouter() {
+            if has_response_format && require_parameters {
+                upstream = send_chat_attempt(
+                    &api_client,
+                    &input,
+                    &selection.model,
+                    false,
+                    true,
+                    should_stream,
+                    true,
+                )
+                .await?;
+            }
+            if has_response_format && !upstream.status().is_success() {
+                upstream = send_chat_attempt(
+                    &api_client,
+                    &input,
+                    &selection.model,
+                    false,
+                    false,
+                    should_stream,
+                    true,
+                )
+                .await?;
+            }
+        } else {
+            if effort_requested && is_reasoning_rejection(upstream.status()) {
+                upstream = send_chat_attempt(
+                    &api_client,
+                    &input,
+                    &selection.model,
+                    false,
+                    has_response_format,
+                    should_stream,
+                    false,
+                )
+                .await?;
+            }
+            let retry_without_format = !upstream.status().is_success()
+                && has_response_format
+                && (!api_client.is_anthropic()
+                    || upstream.status() == axum::http::StatusCode::BAD_REQUEST);
+            if retry_without_format {
+                upstream = send_chat_attempt(
+                    &api_client,
+                    &input,
+                    &selection.model,
+                    false,
+                    false,
+                    should_stream,
+                    effort_requested,
+                )
+                .await?;
+                if !upstream.status().is_success()
+                    && effort_requested
+                    && is_reasoning_rejection(upstream.status())
+                {
+                    upstream = send_chat_attempt(
+                        &api_client,
+                        &input,
+                        &selection.model,
+                        false,
+                        false,
+                        should_stream,
+                        false,
+                    )
+                    .await?;
+                }
+            }
         }
     }
 

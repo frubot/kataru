@@ -1243,7 +1243,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onShowOnboarding 
                                             onChange={(value) => setReasoningEffort(isReasoningEffort(value) ? value : 'none')}
                                             options={REASONING_EFFORT_OPTIONS}
                                             ariaLabel="会話の推論レベル"
-                                            title="推論レベル: OpenRouterの対応モデルのみ有効です。"
+                                            title="推論レベル: 選択中の接続先（OpenRouter・OpenAI互換・Anthropic）の対応モデルで有効です。未対応の場合は自動的に省略されます。"
                                             style={{ flex: '0 1 auto', minWidth: 0 }}
                                         />
                                     )}
@@ -1257,6 +1257,9 @@ export default function GlobalSettingsModal({ isOpen, onClose, onShowOnboarding 
                                     }}>
                                         会話の生成パラメータ
                                     </summary>
+                                    <p style={{ margin: '0.5rem 0 0.75rem', fontSize: '0.75rem', color: 'var(--text-muted)', lineHeight: 1.6 }}>
+                                        チェックを入れた項目だけをAPIに送信します。未チェックの項目はモデル・プロバイダの既定値を使用します。
+                                    </p>
                                     <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
                                         {CHAT_SAMPLING_KEYS.map((key) => (
                                             <ParamSlider

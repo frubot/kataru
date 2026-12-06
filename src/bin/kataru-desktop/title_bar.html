@@ -16,7 +16,7 @@
     overflow: hidden;
     background: var(--bg);
     color: var(--text);
-    font: 13px "Segoe UI Variable Text", "Segoe UI", "Yu Gothic UI", sans-serif;
+    font: 13px "Segoe UI Variable Text", "Segoe UI", "Yu Gothic UI", system-ui, -apple-system, "Noto Sans CJK JP", sans-serif;
     user-select: none;
     cursor: default;
   }
@@ -26,6 +26,11 @@
     height: 100%;
     box-sizing: border-box;
     border-bottom: 1px solid var(--border);
+  }
+  body.all-edges:not(.maximized) .bar {
+    border-top: 1px solid var(--border);
+    border-left: 1px solid var(--border);
+    border-right: 1px solid var(--border);
   }
   .menus {
     display: flex;
@@ -54,20 +59,28 @@
   .drag-area { flex: 1; }
   .controls { display: flex; }
   .controls button {
+    display: grid;
+    place-items: center;
     width: 46px;
     border: 0;
     padding: 0;
     background: transparent;
     color: inherit;
-    font: 10px "Segoe Fluent Icons", "Segoe MDL2 Assets";
   }
   .controls button:hover { background: var(--hover); }
   .controls .close:hover { background: #c42b1c; color: #fff; }
+  .controls .icon-restore { display: none; }
+  body.maximized .controls .icon-maximize { display: none; }
+  body.maximized .controls .icon-restore { display: block; }
   body.inactive .bar { color: var(--muted); }
   .resize { position: fixed; top: 0; height: 4px; }
   .resize.n { left: 8px; right: 8px; cursor: n-resize; }
-  .resize.nw { left: 0; width: 8px; cursor: nw-resize; }
-  .resize.ne { right: 0; width: 8px; cursor: ne-resize; }
+  .resize.nw { left: 0; width: 8px; height: 8px; cursor: nw-resize; }
+  .resize.ne { right: 0; width: 8px; height: 8px; cursor: ne-resize; }
+  .resize.side { display: none; top: 8px; bottom: 0; height: auto; width: 5px; }
+  body.all-edges .resize.side { display: block; }
+  .resize.w { left: 0; cursor: w-resize; }
+  .resize.e { right: 0; cursor: e-resize; }
   body.maximized .resize { display: none; }
 </style>
 </head>
@@ -83,14 +96,23 @@
   </div>
   <div class="drag-area"></div>
   <div class="controls">
-    <button id="minimize" title="最小化" aria-label="最小化">&#xE921;</button>
-    <button id="maximize" title="最大化" aria-label="最大化">&#xE922;</button>
-    <button id="close" class="close" title="閉じる" aria-label="閉じる">&#xE8BB;</button>
+    <button id="minimize" title="最小化" aria-label="最小化">
+      <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1" aria-hidden="true"><path d="M0 5h10"/></svg>
+    </button>
+    <button id="maximize" title="最大化" aria-label="最大化">
+      <svg class="icon-maximize" width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1" aria-hidden="true"><rect x="0.5" y="0.5" width="9" height="9"/></svg>
+      <svg class="icon-restore" width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1" aria-hidden="true"><path d="M2.5 2.5V0.5h7v7h-2"/><rect x="0.5" y="2.5" width="7" height="7"/></svg>
+    </button>
+    <button id="close" class="close" title="閉じる" aria-label="閉じる">
+      <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.1" aria-hidden="true"><path d="M1 1l8 8M9 1L1 9"/></svg>
+    </button>
   </div>
 </div>
 <div class="resize n" data-direction="n"></div>
 <div class="resize nw" data-direction="nw"></div>
 <div class="resize ne" data-direction="ne"></div>
+<div class="resize side w" data-direction="w"></div>
+<div class="resize side e" data-direction="e"></div>
 <script>
   const post = (message) => window.ipc.postMessage(message);
   const maximizeButton = document.getElementById('maximize');
@@ -160,10 +182,12 @@
     },
     setMaximized(maximized) {
       document.body.classList.toggle('maximized', maximized);
-      maximizeButton.textContent = maximized ? '' : '';
       const label = maximized ? '元に戻す' : '最大化';
       maximizeButton.title = label;
       maximizeButton.setAttribute('aria-label', label);
+    },
+    setAllEdges(enabled) {
+      document.body.classList.toggle('all-edges', enabled);
     },
     setActive(active) {
       document.body.classList.toggle('inactive', !active);

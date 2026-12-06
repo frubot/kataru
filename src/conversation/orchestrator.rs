@@ -59,8 +59,6 @@ use super::{
 const DEFAULT_MAX_HISTORY: usize = 20;
 const CHAT_COMPLETION_MAX_TOKENS: u64 = 2048;
 const DEFAULT_MAX_CHARACTERS: u64 = 512;
-const DEFAULT_TEMPERATURE: f64 = 0.8;
-const DEFAULT_TOP_P: f64 = 1.0;
 const MEMORY_LIMIT: usize = 8;
 const MEMORY_MIN_IMPORTANCE: f64 = 0.4;
 const MEMORY_MIN_CONFIDENCE: f64 = 0.7;
@@ -121,7 +119,8 @@ fn character_max_characters(character: &Value) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-/// OpenRouterの `reasoning.effort` として受理する値だけを通す。
+/// 推論レベルとして受理する値だけを通す。接続先ごとの送信形式への変換は
+/// `src/ai/routes/structured.rs` と `src/ai/anthropic.rs` が行う。
 fn reasoning_effort_str(value: Option<&str>) -> Option<&str> {
     value.filter(|effort| matches!(*effort, "none" | "low" | "medium" | "high"))
 }
@@ -949,13 +948,13 @@ fn chat_completion_body(
         "model": model,
         "messages": messages,
         "max_tokens": max_tokens,
-        "temperature": number_f64(sampling, "temperature", DEFAULT_TEMPERATURE),
-        "top_p": number_f64(sampling, "topP", DEFAULT_TOP_P),
         "stream": false,
     });
-    // 未設定のTop K・Min P・ペナルティは送らず、プロバイダの既定値に任せる。
-    // llama.cppなどはサーバー側の既定値を持つため、0で上書きしない。
+    // 未設定の生成パラメータは送らず、プロバイダ・モデルの既定値に任せる。
+    // llama.cppなどはサーバー側の既定値を持つため、既定値で上書きしない。
     for (setting, parameter) in [
+        ("temperature", "temperature"),
+        ("topP", "top_p"),
         ("topK", "top_k"),
         ("minP", "min_p"),
         ("frequencyPenalty", "frequency_penalty"),
@@ -3134,10 +3133,6 @@ fn number_u64(value: &Value, key: &str, fallback: u64) -> u64 {
     value.get(key).and_then(Value::as_u64).unwrap_or(fallback)
 }
 
-fn number_f64(value: &Value, key: &str, fallback: f64) -> f64 {
-    value.get(key).and_then(Value::as_f64).unwrap_or(fallback)
-}
-
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3267,7 +3262,10 @@ mod tests {
 
         for sampling in [
             Value::Null,
+            json!({}),
             json!({
+                "temperature": null,
+                "topP": null,
                 "topK": null,
                 "minP": null,
                 "frequencyPenalty": null,
@@ -3277,6 +3275,8 @@ mod tests {
         ] {
             let body = chat_completion_body("test-model", Vec::new(), &sampling, None, 2048);
             for key in [
+                "temperature",
+                "top_p",
                 "top_k",
                 "min_p",
                 "frequency_penalty",
@@ -3285,8 +3285,6 @@ mod tests {
             ] {
                 assert!(body.get(key).is_none(), "unset {key} must be omitted");
             }
-            assert_eq!(body["temperature"], DEFAULT_TEMPERATURE);
-            assert_eq!(body["top_p"], DEFAULT_TOP_P);
         }
     }
 

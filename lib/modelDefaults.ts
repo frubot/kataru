@@ -19,7 +19,9 @@ export function isEmptyModelRef(ref: ModelRef | null | undefined): boolean {
     return !ref || (!ref.connectionId.trim() && !ref.model.trim());
 }
 
-/** OpenRouterの `reasoning.effort` に対応する推論レベル。'none' は推論なし。 */
+/** 推論レベル。接続先に応じて OpenRouter の `reasoning.effort`、OpenAI 互換の
+ * `reasoning_effort`、Anthropic の thinking / `output_config.effort` へ変換される。
+ * 'none' は推論なし。 */
 export type ReasoningEffort = 'none' | 'low' | 'medium' | 'high';
 
 export const DEFAULT_REASONING_EFFORT: ReasoningEffort = 'none';

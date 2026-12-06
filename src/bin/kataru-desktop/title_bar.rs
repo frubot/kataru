@@ -5,8 +5,11 @@ use tao::{
     event_loop::EventLoopProxy,
     window::{ResizeDirection, Window},
 };
+use wry::{WebContext, WebView, WebViewBuilder};
+
+#[cfg(windows)]
 use wry::{
-    Rect, WebContext, WebView, WebViewBuilder,
+    Rect,
     dpi::{LogicalPosition, LogicalSize},
 };
 
@@ -58,6 +61,9 @@ pub enum Command {
     Ready,
     /// どちらかのWebViewのフォーカスが変わった。
     ActivationChanged,
+    /// 最大化などウインドウの状態が変わった。
+    #[cfg(target_os = "linux")]
+    WindowStateChanged,
     Drag,
     Minimize,
     ToggleMaximize,
@@ -92,6 +98,8 @@ impl Command {
             "resize-n" => Self::Resize(ResizeDirection::North),
             "resize-nw" => Self::Resize(ResizeDirection::NorthWest),
             "resize-ne" => Self::Resize(ResizeDirection::NorthEast),
+            "resize-w" => Self::Resize(ResizeDirection::West),
+            "resize-e" => Self::Resize(ResizeDirection::East),
             "toggle-sidebar" => Self::ToggleSidebar,
             "menu-close" => Self::CloseMenu,
             _ => return None,
@@ -106,7 +114,9 @@ pub enum AppViewMessage {
     ActivationChanged,
     MenuClosed,
     Shortcut(Shortcut),
-    /// 最後にダウンロードしたファイルをエクスプローラーで表示する。
+    /// アプリ画面側の端からリサイズを開始する（Linuxなど全辺自前リサイズ環境用）。
+    Resize(ResizeDirection),
+    /// 最後にダウンロードしたファイルをファイルマネージャーで表示する。
     RevealDownload,
 }
 
@@ -119,6 +129,11 @@ impl AppViewMessage {
             ACTIVATION_MESSAGE => Some(Self::ActivationChanged),
             "menu-closed" => Some(Self::MenuClosed),
             "reveal-download" => Some(Self::RevealDownload),
+            "resize-w" => Some(Self::Resize(ResizeDirection::West)),
+            "resize-e" => Some(Self::Resize(ResizeDirection::East)),
+            "resize-s" => Some(Self::Resize(ResizeDirection::South)),
+            "resize-sw" => Some(Self::Resize(ResizeDirection::SouthWest)),
+            "resize-se" => Some(Self::Resize(ResizeDirection::SouthEast)),
             _ => parse_theme_message(message).map(Self::Theme),
         }
     }
@@ -136,28 +151,52 @@ impl TitleBar {
         web_context: &mut WebContext,
         proxy: EventLoopProxy<UserEvent>,
     ) -> Result<Self, wry::Error> {
-        let view = WebViewBuilder::new_with_web_context(web_context)
+        let builder = WebViewBuilder::new_with_web_context(web_context)
             .with_html(HTML)
-            .with_bounds(title_bar_bounds(window))
             .with_background_color(DEFAULT_BACKGROUND)
             .with_ipc_handler(move |request| {
                 if let Some(command) = Command::parse(request.body()) {
                     let _ = proxy.send_event(UserEvent::TitleBar(command));
                 }
-            })
+            });
+
+        #[cfg(windows)]
+        let view = builder
+            .with_bounds(title_bar_bounds(window))
             .build_as_child(window)?;
+
+        #[cfg(target_os = "linux")]
+        let view = {
+            use gtk::prelude::*;
+            use tao::platform::unix::WindowExtUnix;
+            use wry::{WebViewBuilderExtUnix, WebViewExtUnix};
+
+            let vbox = window
+                .default_vbox()
+                .ok_or(wry::Error::UnsupportedWindowHandle)?;
+            let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            container.set_size_request(-1, HEIGHT as i32);
+            container.set_vexpand(false);
+            vbox.pack_start(&container, false, true, 0);
+            let view = builder.build_gtk(&container)?;
+            view.webview().set_size_request(-1, HEIGHT as i32);
+            container.show_all();
+            view
+        };
+
         Ok(Self { view, theme: None })
     }
 
     /// ウインドウの大きさに合わせてタイトルバーの位置を更新し、最大化状態を反映する。
     pub fn layout(&self, window: &Window) {
+        #[cfg(windows)]
         let _ = self.view.set_bounds(title_bar_bounds(window));
         self.call(&format!("setMaximized({})", window.is_maximized()));
     }
 
     /// ウインドウがアクティブかどうかを確認し、文字色に反映する。アクティブかどうかを返す。
     ///
-    /// フォーカスがWebView側にあると親ウインドウのFocusedはfalseになるため、前面のウインドウで判定する。
+    /// WindowsではフォーカスがWebView側にあると親ウインドウのFocusedはfalseになるため、前面のウインドウで判定する。
     pub fn update_active(&self, window: &Window) -> bool {
         let active = is_foreground(window);
         self.call(&format!("setActive({active})"));
@@ -176,6 +215,9 @@ impl TitleBar {
 
     /// 読み込み完了時に、それまでに受け取った状態をまとめて反映する。
     pub fn sync(&self, window: &Window) {
+        if cfg!(target_os = "linux") {
+            self.call("setAllEdges(true)");
+        }
         if let Some(theme) = &self.theme {
             self.call(&format!("setTheme({theme})"));
         }
@@ -193,14 +235,21 @@ impl TitleBar {
 /// アプリ画面のWebViewを作る設定を加える。
 pub fn configure_app_view<'a>(
     builder: WebViewBuilder<'a>,
-    window: &Window,
+    #[cfg_attr(not(windows), allow(unused_variables))] window: &Window,
     proxy: EventLoopProxy<UserEvent>,
 ) -> WebViewBuilder<'a> {
     let download_proxy = proxy.clone();
-    builder
+    #[cfg(windows)]
+    let builder = builder
         .with_bounds(app_bounds(window))
+        .with_hotkeys_zoom(true);
+    #[cfg(target_os = "linux")]
+    let builder = builder
+        .with_initialization_script("window.__kataruDesktopAllEdges = true;")
+        .with_download_started_handler(|_url, _path| true);
+
+    builder
         .with_initialization_script(APP_VIEW_SCRIPT)
-        .with_hotkeys_zoom(true)
         .with_download_completed_handler(move |_url, path, success| {
             let _ = download_proxy.send_event(UserEvent::DownloadFinished { path, success });
         })
@@ -209,6 +258,12 @@ pub fn configure_app_view<'a>(
                 let _ = proxy.send_event(UserEvent::AppView(message));
             }
         })
+}
+
+/// アプリ画面へ、最大化状態の変化を伝える（Linuxの枠線・リサイズ帯の表示切り替えに使う）。
+#[cfg(target_os = "linux")]
+pub fn sync_app_view_maximized(view: &WebView, maximized: bool) {
+    let _ = view.evaluate_script(&format!("window.__kataruSetMaximized?.({maximized})"));
 }
 
 /// アプリ画面へ、タイトルバーの操作を通知する。
@@ -238,6 +293,7 @@ pub fn close_menu(view: &WebView) {
     emit_to_app_view(view, &json!({ "type": "close-menu" }));
 }
 
+#[cfg(windows)]
 fn is_foreground(window: &Window) -> bool {
     use tao::platform::windows::WindowExtWindows;
     use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
@@ -247,7 +303,13 @@ fn is_foreground(window: &Window) -> bool {
     foreground as isize == window.hwnd()
 }
 
+#[cfg(target_os = "linux")]
+fn is_foreground(window: &Window) -> bool {
+    window.is_focused()
+}
+
 /// アプリ画面を表示する領域（タイトルバーの下）。
+#[cfg(windows)]
 pub fn app_bounds(window: &Window) -> Rect {
     let (width, height) = logical_inner_size(window);
     Rect {
@@ -256,6 +318,7 @@ pub fn app_bounds(window: &Window) -> Rect {
     }
 }
 
+#[cfg(windows)]
 fn title_bar_bounds(window: &Window) -> Rect {
     let (width, _) = logical_inner_size(window);
     Rect {
@@ -264,6 +327,7 @@ fn title_bar_bounds(window: &Window) -> Rect {
     }
 }
 
+#[cfg(windows)]
 fn logical_inner_size(window: &Window) -> (f64, f64) {
     let size = window.inner_size().to_logical::<f64>(window.scale_factor());
     (size.width, size.height)
@@ -298,6 +362,10 @@ mod tests {
             Some(Command::Resize(ResizeDirection::NorthEast))
         );
         assert_eq!(
+            Command::parse("resize-w"),
+            Some(Command::Resize(ResizeDirection::West))
+        );
+        assert_eq!(
             Command::parse("menu:view:52.5"),
             Some(Command::OpenMenu {
                 menu: Menu::View,
@@ -325,6 +393,11 @@ mod tests {
             AppViewMessage::parse("reveal-download"),
             Some(AppViewMessage::RevealDownload)
         );
+        assert_eq!(
+            AppViewMessage::parse("resize-se"),
+            Some(AppViewMessage::Resize(ResizeDirection::SouthEast))
+        );
+        assert_eq!(AppViewMessage::parse("resize-n"), None);
         assert_eq!(AppViewMessage::parse("shortcut:alt-f4"), None);
         assert_eq!(AppViewMessage::parse("close"), None);
     }

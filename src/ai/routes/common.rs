@@ -1,6 +1,6 @@
 use axum::{
     body::Body,
-    http::{HeaderValue, header},
+    http::{HeaderValue, StatusCode, header},
     response::Response,
 };
 use serde_json::{Map, Value};
@@ -180,6 +180,60 @@ fn has_unset_model_selection(body: &Value, field: &str, role: &str) -> bool {
             .and_then(|config| config.get("modelDefaults"))
             .and_then(|defaults| defaults.get(role))
             .is_some_and(is_unset)
+}
+
+/// Kataru が受理する推論レベル。未知の値は `None` として扱う。
+pub(crate) fn normalize_reasoning_effort(value: Option<&str>) -> Option<&'static str> {
+    match value {
+        Some("none") => Some("none"),
+        Some("low") => Some("low"),
+        Some("medium") => Some("medium"),
+        Some("high") => Some("high"),
+        _ => None,
+    }
+}
+
+/// Reads the requested reasoning effort from the internal request body:
+/// `reasoningEffort` (Kataru/OpenRouter shape), `reasoning_effort` (OpenAI
+/// shape), or `reasoning.effort` (OpenRouter response/request shape).
+pub(crate) fn reasoning_effort(body: &Value) -> Option<&'static str> {
+    normalize_reasoning_effort(
+        body.get("reasoningEffort")
+            .and_then(Value::as_str)
+            .or_else(|| body.get("reasoning_effort").and_then(Value::as_str))
+            .or_else(|| {
+                body.get("reasoning")
+                    .and_then(|reasoning| reasoning.get("effort"))
+                    .and_then(Value::as_str)
+            }),
+    )
+}
+
+/// Removes every internal reasoning-effort key and returns the normalized
+/// effort. The caller re-inserts the upstream-specific shape.
+pub(crate) fn take_reasoning_effort(body: &mut Map<String, Value>) -> Option<&'static str> {
+    let effort = normalize_reasoning_effort(
+        body.get("reasoningEffort")
+            .and_then(Value::as_str)
+            .or_else(|| body.get("reasoning_effort").and_then(Value::as_str))
+            .or_else(|| {
+                body.get("reasoning")
+                    .and_then(|reasoning| reasoning.get("effort"))
+                    .and_then(Value::as_str)
+            }),
+    );
+    body.remove("reasoningEffort");
+    body.remove("reasoning_effort");
+    effort
+}
+
+/// Whether an upstream rejection looks like an unsupported reasoning/thinking
+/// parameter: 400 Bad Request or 422 Unprocessable Entity.
+pub(crate) fn is_reasoning_rejection(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+    )
 }
 
 pub(super) fn copy_if_present(

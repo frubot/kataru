@@ -85,9 +85,7 @@ pub async fn summarize(
         "stream": false,
         "max_tokens": 2048
     });
-    if api_client.is_openrouter() {
-        request["reasoning"] = json!({ "effort": "low" });
-    }
+    request["reasoningEffort"] = json!("low");
     let data = plain_completion(&api_client, request, 60).await?;
     Ok(Json(json!({ "summary": extract_message_text(&data) })).into_response())
 }
@@ -227,9 +225,7 @@ pub async fn detect_expression_name(
         "temperature": 0.0,
         "max_tokens": 64
     });
-    if api_client.is_openrouter() {
-        request["reasoning"] = json!({ "effort": "none" });
-    }
+    request["reasoningEffort"] = json!("none");
     let data =
         structured_completion(&api_client, request, expression_identifier_schema(), 60).await?;
     let content = extract_message_text(&data);
@@ -323,9 +319,7 @@ pub async fn detect_costume_name(
         "temperature": 0.0,
         "max_tokens": 64
     });
-    if api_client.is_openrouter() {
-        request["reasoning"] = json!({ "effort": "none" });
-    }
+    request["reasoningEffort"] = json!("none");
     let data = structured_completion(&api_client, request, costume_identifier_schema(), 60).await?;
     let content = extract_message_text(&data);
     let name = parse_json_object_text(&content)
@@ -574,9 +568,7 @@ relationship ではユーザー視点でキャラクターとの関係性につ�
         "temperature": if direction.is_empty() { 1.05 } else { 0.9 },
         "max_tokens": 2400
     });
-    if api_client.is_openrouter() {
-        request["reasoning"] = json!({ "effort": "low" });
-    }
+    request["reasoningEffort"] = json!("low");
     let data = structured_completion(&api_client, request, character_schema(), 60).await?;
     let content = extract_message_text(&data);
     if content.trim().is_empty() {
@@ -680,9 +672,7 @@ pub async fn generate_situation_description(
         "temperature": if direction.is_empty() { 1.0 } else { 0.85 },
         "max_tokens": 1000
     });
-    if api_client.is_openrouter() {
-        request["reasoning"] = json!({ "effort": "none" });
-    }
+    request["reasoningEffort"] = json!("none");
     let data =
         structured_completion(&api_client, request, situation_description_schema(), 60).await?;
     let content = extract_message_text(&data);
@@ -952,9 +942,7 @@ pub async fn generate_reply_suggestions(
         "temperature": 0.85,
         "max_tokens": 480
     });
-    if api_client.is_openrouter() {
-        request["reasoning"] = json!({ "effort": "none" });
-    }
+    request["reasoningEffort"] = json!("none");
     let data = structured_completion(&api_client, request, reply_suggestion_schema(), 60).await?;
     let suggestions =
         normalize_reply_suggestions(&extract_message_text(&data)).ok_or_else(|| {
@@ -1016,9 +1004,7 @@ pub async fn generate_title(
         "temperature": 0.3,
         "max_tokens": 48
     });
-    if api_client.is_openrouter() {
-        request["reasoning"] = json!({ "effort": "none" });
-    }
+    request["reasoningEffort"] = json!("none");
     let data = plain_completion(&api_client, request, 60).await?;
     let title = normalize_generated_title(&extract_message_text(&data)).ok_or_else(|| {
         AppError::Upstream(

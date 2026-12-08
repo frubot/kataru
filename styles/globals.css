@@ -2645,11 +2645,10 @@ body {
 .assistant-action-description {
   max-width: 100%;
   margin: 0.35rem 0.25rem;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   font-size: 0.9rem;
   font-style: italic;
   line-height: 1.55;
-  opacity: 0.82;
   overflow-wrap: anywhere;
 }
 

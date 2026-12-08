@@ -17,7 +17,7 @@ keyring = "4.1"
 mime_guess = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "multipart"] }
 rpassword = "7.5"
-rusqlite = { version = "0.42", features = ["backup", "bundled"] }
+rusqlite = { version = "0.43", features = ["backup", "bundled"] }
 rust-embed = "8"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -60,7 +60,7 @@ path = "src/bin/kataru-desktop/main.rs"
 required-features = ["desktop"]
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_Foundation"], optional = true }
+windows-sys = { version = "0.101", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_Foundation"], optional = true }
 
 [target."cfg(target_os = \"linux\")".dependencies]
 gtk = { version = "0.18", optional = true }
